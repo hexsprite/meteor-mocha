@@ -11,7 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  createIdleStateDir,
   createIdleTimer,
+  idleStateFile,
   MAX_IDLE_TIMEOUT_MS,
   parseIdleTimeoutMs,
   readElapsedIdleMs,
@@ -194,4 +196,27 @@ test('last activity persists across processes and a missing file reads as no ela
   assert.equal(readElapsedIdleMs(file, 5000), 0);
   writeLastActivity(file, 1000);
   assert.equal(readElapsedIdleMs(file, 5000), 4000);
+});
+
+test('idleStateFile is null without a launch-scoped directory, so no shared-path state exists', () => {
+  assert.equal(idleStateFile({}), null);
+  assert.equal(readElapsedIdleMs(null), 0);
+  writeLastActivity(null);
+});
+
+test('idleStateFile lives inside the launch directory, so a new launch inherits no deadline', () => {
+  const first = createIdleStateDir();
+  const second = createIdleStateDir();
+  try {
+    assert.notEqual(first, second);
+    assert.equal(fs.statSync(first).mode & 0o077, 0);
+    const file = idleStateFile({ METEOR_MOCHA_IDLE_STATE: first });
+    assert.equal(path.dirname(file), first);
+    writeLastActivity(file, 1000);
+    assert.equal(readElapsedIdleMs(file, 5000), 4000);
+    assert.equal(readElapsedIdleMs(idleStateFile({ METEOR_MOCHA_IDLE_STATE: second }), 5000), 0);
+  } finally {
+    fs.rmSync(first, { recursive: true, force: true });
+    fs.rmSync(second, { recursive: true, force: true });
+  }
 });

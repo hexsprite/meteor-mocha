@@ -1248,8 +1248,10 @@ async function startDaemon(quiet = false) {
       const out = fs.openSync(logFile, 'a')
       const err = fs.openSync(logFile, 'a')
 
+      const idleStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meteor-mocha-idle-'))
       const child = spawn('npm', ['run', 'test:daemon'], {
         detached: true,
+        env: { ...process.env, METEOR_MOCHA_IDLE_STATE: idleStateDir },
         stdio: ['ignore', out, err],
         cwd: process.cwd(),
       })

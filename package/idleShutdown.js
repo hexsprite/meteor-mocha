@@ -86,12 +86,24 @@ export function resolveReapGroup({ pid, getGroupId, getCommandLine }) {
     : null;
 }
 
-/** Last-activity file shared by every Meteor server restart under one daemon (same parent pid). */
-export function idleStateFile(ppid = process.ppid) {
-  return path.join(os.tmpdir(), `meteor-mocha-idle-${ppid}.json`);
+export const IDLE_STATE_ENV = 'METEOR_MOCHA_IDLE_STATE';
+
+/** One private directory per daemon launch (mode 0700), so a reused PID or a planted symlink cannot reach the state. */
+export function createIdleStateDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'meteor-mocha-idle-'));
+}
+
+/**
+ * Last-activity file for this daemon launch, shared by the Meteor restarts the
+ * launcher spawns. null when no launcher supplied one: a restart then gets a fresh window.
+ */
+export function idleStateFile(env = process.env) {
+  const dir = env[IDLE_STATE_ENV];
+  return dir ? path.join(dir, 'idle.json') : null;
 }
 
 export function writeLastActivity(file, now = Date.now()) {
+  if (!file) return;
   try {
     fs.writeFileSync(file, JSON.stringify({ lastActivityMs: now }));
   } catch {
@@ -101,6 +113,7 @@ export function writeLastActivity(file, now = Date.now()) {
 
 /** Milliseconds idle already spent by earlier server processes; 0 when unknown. */
 export function readElapsedIdleMs(file, now = Date.now()) {
+  if (!file) return 0;
   try {
     const { lastActivityMs } = JSON.parse(fs.readFileSync(file, 'utf8'));
     return Number.isFinite(lastActivityMs) ? Math.max(0, now - lastActivityMs) : 0;
