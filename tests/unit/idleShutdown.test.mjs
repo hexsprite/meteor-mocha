@@ -1,0 +1,155 @@
+// Unit tests for the daemon idle-exit timer (fo-idvpw).
+//
+// Symptom: healthy test daemons ran forever and piled up across worktrees
+// (18 processes at 7-9h old; load 150 on 10 cores). Idle means no /test/run
+// request for the window; a file-change rebuild must not count.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  createIdleTimer,
+  parseIdleTimeoutMs,
+  resolveReapGroup,
+  DEFAULT_IDLE_TIMEOUT_MS,
+} from '../../package/idleShutdown.js';
+
+// Injected clock: timers fire only when advance() passes their deadline.
+function makeClock() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimer(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { fn, at: now + ms });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        const due = [...timers.entries()]
+          .filter(([, t]) => t.at <= target)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        now = due[1].at;
+        timers.delete(due[0]);
+        due[1].fn();
+      }
+      now = target;
+    },
+  };
+}
+
+test('calls onIdle once when no run request arrives for the window', () => {
+  const clock = makeClock();
+  let idle = 0;
+  const timer = createIdleTimer({ timeoutMs: 1000, onIdle: () => idle++, ...clock });
+  timer.touch();
+  clock.advance(999);
+  assert.equal(idle, 0);
+  clock.advance(1);
+  assert.equal(idle, 1);
+  clock.advance(10_000);
+  assert.equal(idle, 1);
+});
+
+test('a run request mid-window resets the timer', () => {
+  const clock = makeClock();
+  let idle = 0;
+  const timer = createIdleTimer({ timeoutMs: 1000, onIdle: () => idle++, ...clock });
+  timer.touch();
+  clock.advance(800);
+  timer.touch();
+  clock.advance(800);
+  assert.equal(idle, 0);
+  clock.advance(200);
+  assert.equal(idle, 1);
+});
+
+test('activity that never calls touch (a file-change rebuild) does not extend the window', () => {
+  const clock = makeClock();
+  let idle = 0;
+  const timer = createIdleTimer({ timeoutMs: 1000, onIdle: () => idle++, ...clock });
+  timer.touch();
+  clock.advance(500);
+  // A rebuild happens here; only /test/run calls touch(), so nothing resets.
+  clock.advance(500);
+  assert.equal(idle, 1);
+});
+
+test('stays alive while a run is in flight and re-arms for a full window afterwards', () => {
+  const clock = makeClock();
+  let idle = 0;
+  let busy = true;
+  const timer = createIdleTimer({
+    timeoutMs: 1000,
+    onIdle: () => idle++,
+    isBusy: () => busy,
+    ...clock,
+  });
+  timer.touch();
+  clock.advance(1000);
+  assert.equal(idle, 0);
+  busy = false;
+  clock.advance(999);
+  assert.equal(idle, 0);
+  clock.advance(1);
+  assert.equal(idle, 1);
+});
+
+test('stop() cancels a pending idle exit', () => {
+  const clock = makeClock();
+  let idle = 0;
+  const timer = createIdleTimer({ timeoutMs: 1000, onIdle: () => idle++, ...clock });
+  timer.touch();
+  timer.stop();
+  clock.advance(5000);
+  assert.equal(idle, 0);
+});
+
+test('a non-positive timeout disables the timer', () => {
+  const clock = makeClock();
+  let idle = 0;
+  const timer = createIdleTimer({ timeoutMs: 0, onIdle: () => idle++, ...clock });
+  timer.touch();
+  clock.advance(1e9);
+  assert.equal(idle, 0);
+});
+
+test('parseIdleTimeoutMs reads TEST_DAEMON_IDLE_TIMEOUT_MS with a documented default', () => {
+  assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 60 * 60 * 1000);
+  assert.equal(parseIdleTimeoutMs({}), DEFAULT_IDLE_TIMEOUT_MS);
+  assert.equal(parseIdleTimeoutMs({ TEST_DAEMON_IDLE_TIMEOUT_MS: '' }), DEFAULT_IDLE_TIMEOUT_MS);
+  assert.equal(parseIdleTimeoutMs({ TEST_DAEMON_IDLE_TIMEOUT_MS: '5000' }), 5000);
+  assert.equal(parseIdleTimeoutMs({ TEST_DAEMON_IDLE_TIMEOUT_MS: '0' }), 0);
+  assert.equal(parseIdleTimeoutMs({ TEST_DAEMON_IDLE_TIMEOUT_MS: 'abc' }), DEFAULT_IDLE_TIMEOUT_MS);
+  assert.equal(parseIdleTimeoutMs({ TEST_DAEMON_IDLE_TIMEOUT_MS: '-5' }), DEFAULT_IDLE_TIMEOUT_MS);
+});
+
+test('resolveReapGroup targets the process group only when its leader is the daemon wrapper', () => {
+  const daemon = resolveReapGroup({
+    pid: 200,
+    getGroupId: () => 100,
+    getCommandLine: (pid) => (pid === 100 ? 'npm run test:daemon' : null),
+  });
+  assert.equal(daemon, 100);
+});
+
+test('resolveReapGroup refuses a group led by something else (a foreground shell run)', () => {
+  assert.equal(
+    resolveReapGroup({
+      pid: 200,
+      getGroupId: () => 100,
+      getCommandLine: () => '-bash',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveReapGroup({ pid: 200, getGroupId: () => null, getCommandLine: () => null }),
+    null,
+  );
+});

@@ -271,6 +271,7 @@ daemon: `./scripts/test-run daemon stop` (auto-restarts on the next run).
 | `TEST_DAEMON_RELOAD_FILE` | `imports/startup/tests/server.ts` | File to touch when triggering a hot reload after Mongo timeouts |
 | `TEST_DAEMON_STARTUP_TIMEOUT_MS` | `240000` | Soft per-attempt budget for `meteor test` to reach a serving `/test/health`. After this, the poller keeps waiting only if the daemon log is still being written (forward-progress signal). |
 | `TEST_DAEMON_STARTUP_HARD_TIMEOUT_MS` | `600000` | Hard per-attempt ceiling — even with continuous log activity we never wait longer than this for a single attempt before retrying / failing. |
+| `TEST_DAEMON_IDLE_TIMEOUT_MS` | `3600000` (1 h) | The daemon exits on its own after this long with no `/test/run` request, notifying connected clients with the `daemon-shutdown` event and SIGTERMing its whole process group (mongod, rspack watchers). File-change rebuilds do not count as activity; a run in flight keeps it alive. `0` disables. The cost of an idle exit is one cold start. |
 
 ## File Tracking
 

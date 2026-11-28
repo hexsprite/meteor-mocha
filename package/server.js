@@ -5,10 +5,16 @@ import { onMessage } from 'meteor/inter-process-messaging';
 import { WebApp } from 'meteor/webapp';
 import { MongoInternals } from 'meteor/mongo';
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
 import setArgs from './runtimeArgs';
 import handleCoverage from './server.handleCoverage';
+import {
+  createIdleTimer,
+  parseIdleTimeoutMs,
+  resolveReapGroup,
+} from './idleShutdown';
 import { broadcastShutdown } from './shutdownBroadcast';
 
 let mochaOptions;
@@ -308,6 +314,7 @@ function clientTests() {
 let daemonTestsRunning = false;
 let clientDisconnected = false;
 let shuttingDown = false;
+let idleTimer = null;
 
 // Track active SSE connections for graceful shutdown
 const activeConnections = new Set();
@@ -315,8 +322,35 @@ const activeConnections = new Set();
 // Graceful shutdown: notify all connected clients before daemon exits.
 // The broadcast itself lives in shutdownBroadcast.js so it can be unit-tested
 // without booting a Meteor server — see tests/unit/shutdownBroadcast.test.mjs.
+function psField(field, pid) {
+  try {
+    return execFileSync('ps', ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8' }).trim();
+  } catch {
+    return null;
+  }
+}
+
+// SIGTERM the daemon's whole process group (mongod, rspack watchers) the way
+// `test-run daemon stop` does. Our own SIGTERM handler ignores the repeat.
+function reapProcessGroup() {
+  const groupId = resolveReapGroup({
+    pid: process.pid,
+    getGroupId: (pid) => {
+      const parsed = parseInt(psField('pgid', pid), 10);
+      return Number.isNaN(parsed) ? null : parsed;
+    },
+    getCommandLine: (pid) => psField('args', pid),
+  });
+  if (groupId == null) return;
+  try {
+    process.kill(-groupId, 'SIGTERM');
+  } catch {
+    // Group already gone
+  }
+}
+
 function setupShutdownHandlers() {
-  const shutdown = (reason, exitCode) => {
+  const shutdown = (reason, exitCode, { reapGroup = false } = {}) => {
     if (shuttingDown) return; // Prevent double-handling
     shuttingDown = true;
     const connCount = activeConnections.size;
@@ -334,6 +368,7 @@ function setupShutdownHandlers() {
     const finalize = () => {
       if (finalized) return;
       finalized = true;
+      if (reapGroup) reapProcessGroup();
       process.exit(exitCode);
     };
 
@@ -362,6 +397,17 @@ function setupShutdownHandlers() {
     const safetyNet = setTimeout(finalize, 1500);
     if (typeof safetyNet.unref === 'function') safetyNet.unref();
   };
+
+  const idleTimeoutMs = parseIdleTimeoutMs(process.env);
+  idleTimer = createIdleTimer({
+    timeoutMs: idleTimeoutMs,
+    isBusy: () => daemonTestsRunning,
+    onIdle: () => shutdown('idle', 0, { reapGroup: true }),
+  });
+  idleTimer.touch();
+  if (idleTimeoutMs > 0) {
+    console.log(`[daemon] Idle exit after ${Math.round(idleTimeoutMs / 1000)}s without a test run`);
+  }
 
   process.on('SIGTERM', () => shutdown('SIGTERM', 0));
   process.on('SIGINT', () => shutdown('SIGINT', 0));
@@ -680,6 +726,7 @@ function setupDaemonEndpoints() {
 
   // Run tests endpoint (SSE streaming)
   WebApp.handlers.use('/test/run', (req, res) => {
+    if (idleTimer) idleTimer.touch();
     // Parse query params
     const url = new URL(req.url, `http://${req.headers.host}`);
     const grepPattern = url.searchParams.get('grep') || '';
