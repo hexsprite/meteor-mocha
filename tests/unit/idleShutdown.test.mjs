@@ -6,11 +6,17 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
   createIdleTimer,
+  MAX_IDLE_TIMEOUT_MS,
   parseIdleTimeoutMs,
+  readElapsedIdleMs,
   resolveReapGroup,
+  writeLastActivity,
   DEFAULT_IDLE_TIMEOUT_MS,
 } from '../../package/idleShutdown.js';
 
@@ -152,4 +158,40 @@ test('resolveReapGroup refuses a group led by something else (a foreground shell
     resolveReapGroup({ pid: 200, getGroupId: () => null, getCommandLine: () => null }),
     null,
   );
+});
+
+test('a timeout above the Node timer limit falls back to the default instead of firing at once', () => {
+  // 30 days: setTimeout would substitute a 1ms delay and the daemon would exit immediately.
+  const thirtyDays = 30 * 24 * 60 * 60 * 1000;
+  assert.ok(thirtyDays > MAX_IDLE_TIMEOUT_MS);
+  assert.equal(parseIdleTimeoutMs({ TEST_DAEMON_IDLE_TIMEOUT_MS: String(thirtyDays) }), DEFAULT_IDLE_TIMEOUT_MS);
+  assert.equal(
+    parseIdleTimeoutMs({ TEST_DAEMON_IDLE_TIMEOUT_MS: String(MAX_IDLE_TIMEOUT_MS) }),
+    MAX_IDLE_TIMEOUT_MS,
+  );
+});
+
+test('a restarted server keeps the idle deadline of the process it replaced', () => {
+  // Symptom: every hot reload gave an unused daemon a fresh window, so edits kept it alive forever.
+  const clock = makeClock();
+  let idled = 0;
+  const timer = createIdleTimer({
+    timeoutMs: 1000,
+    initialElapsedMs: 700,
+    onIdle: () => idled++,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  timer.start();
+  clock.advance(299);
+  assert.equal(idled, 0);
+  clock.advance(1);
+  assert.equal(idled, 1);
+});
+
+test('last activity persists across processes and a missing file reads as no elapsed time', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'idle-')), 'state.json');
+  assert.equal(readElapsedIdleMs(file, 5000), 0);
+  writeLastActivity(file, 1000);
+  assert.equal(readElapsedIdleMs(file, 5000), 4000);
 });

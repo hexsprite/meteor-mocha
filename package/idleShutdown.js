@@ -4,24 +4,34 @@
  * Kept free of Meteor imports so it unit-tests with an injected clock.
  */
 
-export const DEFAULT_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
-/** TEST_DAEMON_IDLE_TIMEOUT_MS: milliseconds; 0 disables; unset or invalid uses the default. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
+/** setTimeout substitutes 1ms for any delay above 2^31-1, so longer windows are invalid. */
+export const MAX_IDLE_TIMEOUT_MS = 2 ** 31 - 1;
+
+/** TEST_DAEMON_IDLE_TIMEOUT_MS: milliseconds; 0 disables; unset, invalid or above MAX_IDLE_TIMEOUT_MS uses the default. */
 export function parseIdleTimeoutMs(env) {
   const raw = env.TEST_DAEMON_IDLE_TIMEOUT_MS;
   if (raw === undefined || raw === '') return DEFAULT_IDLE_TIMEOUT_MS;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_IDLE_TIMEOUT_MS;
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_IDLE_TIMEOUT_MS ? parsed : DEFAULT_IDLE_TIMEOUT_MS;
 }
 
 /**
  * @param {Object}   opts
  * @param {number}   opts.timeoutMs - window; <= 0 disables the timer.
  * @param {Function} opts.onIdle
+ * @param {number}   [opts.initialElapsedMs] - idle time already spent before this process started.
+ * @param {Function} [opts.onTouch] - called when a real run resets the window.
  * @param {Function} [opts.isBusy]  - true while a run is in flight; the timer re-arms instead of firing.
  */
 export function createIdleTimer({
   timeoutMs,
+  initialElapsedMs = 0,
+  onTouch = () => {},
   onIdle,
   isBusy = () => false,
   setTimer = (fn, ms) => {
@@ -38,7 +48,7 @@ export function createIdleTimer({
     handle = null;
   };
 
-  const touch = () => {
+  const arm = (delayMs) => {
     stop();
     if (!(timeoutMs > 0)) return;
     handle = setTimer(() => {
@@ -48,10 +58,17 @@ export function createIdleTimer({
         return;
       }
       onIdle();
-    }, timeoutMs);
+    }, delayMs);
   };
 
-  return { touch, stop };
+  const touch = () => {
+    onTouch();
+    arm(timeoutMs);
+  };
+
+  const start = () => arm(Math.max(0, timeoutMs - initialElapsedMs));
+
+  return { touch, start, stop };
 }
 
 /**
@@ -67,4 +84,27 @@ export function resolveReapGroup({ pid, getGroupId, getCommandLine }) {
   return typeof leaderCommand === 'string' && leaderCommand.includes('test:daemon')
     ? groupId
     : null;
+}
+
+/** Last-activity file shared by every Meteor server restart under one daemon (same parent pid). */
+export function idleStateFile(ppid = process.ppid) {
+  return path.join(os.tmpdir(), `meteor-mocha-idle-${ppid}.json`);
+}
+
+export function writeLastActivity(file, now = Date.now()) {
+  try {
+    fs.writeFileSync(file, JSON.stringify({ lastActivityMs: now }));
+  } catch {
+    // Persistence is best effort; a restart then gets a fresh window.
+  }
+}
+
+/** Milliseconds idle already spent by earlier server processes; 0 when unknown. */
+export function readElapsedIdleMs(file, now = Date.now()) {
+  try {
+    const { lastActivityMs } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Number.isFinite(lastActivityMs) ? Math.max(0, now - lastActivityMs) : 0;
+  } catch {
+    return 0;
+  }
 }

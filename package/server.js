@@ -12,8 +12,11 @@ import setArgs from './runtimeArgs';
 import handleCoverage from './server.handleCoverage';
 import {
   createIdleTimer,
+  idleStateFile,
   parseIdleTimeoutMs,
+  readElapsedIdleMs,
   resolveReapGroup,
+  writeLastActivity,
 } from './idleShutdown';
 import { broadcastShutdown } from './shutdownBroadcast';
 
@@ -399,12 +402,17 @@ function setupShutdownHandlers() {
   };
 
   const idleTimeoutMs = parseIdleTimeoutMs(process.env);
+  const idleFile = idleStateFile();
+  const initialElapsedMs = readElapsedIdleMs(idleFile);
+  if (initialElapsedMs === 0) writeLastActivity(idleFile);
   idleTimer = createIdleTimer({
     timeoutMs: idleTimeoutMs,
+    initialElapsedMs,
+    onTouch: () => writeLastActivity(idleFile),
     isBusy: () => daemonTestsRunning,
     onIdle: () => shutdown('idle', 0, { reapGroup: true }),
   });
-  idleTimer.touch();
+  idleTimer.start();
   if (idleTimeoutMs > 0) {
     console.log(`[daemon] Idle exit after ${Math.round(idleTimeoutMs / 1000)}s without a test run`);
   }
