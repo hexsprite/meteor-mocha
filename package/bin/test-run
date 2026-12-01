@@ -1947,6 +1947,8 @@ const WATCH_NOTICE_MS = +(process.env.TEST_DAEMON_WATCH_NOTICE_MS || 8000)
 // Backstop for compilation, generation loading, and health recovery during
 // a rebuild. A brief restart outage must not use the watcher-notice budget.
 const REBUILD_WAIT_MS = +(process.env.TEST_DAEMON_REBUILD_WAIT_MS || 300000)
+// Compilation has its own budget; a completed bundle must load promptly.
+const RELOAD_WAIT_MS = +(process.env.TEST_DAEMON_RELOAD_WAIT_MS || 30000)
 // A rebuild restarts Meteor's server, and /test/health is gone for the whole
 // restart. While the daemon's process is alive that gap is a restart in
 // progress, not a wedge, so it gets this window instead of the watch notice.
@@ -2220,6 +2222,7 @@ async function ensureDaemonFresh({
     return Boolean(pid) && isProcessRunning(pid)
   },
   restartWaitMs = RESTART_WAIT_MS,
+  reloadWaitMs = RELOAD_WAIT_MS,
 } = {}) {
   // Nothing is running, so nothing stale can be served: the guard does not
   // apply and startup is about to build from current sources anyway.
@@ -2254,8 +2257,12 @@ async function ensureDaemonFresh({
   const noticeDeadline = now() + WATCH_NOTICE_MS
   const hardDeadline = now() + REBUILD_WAIT_MS
   let healthUnavailableSince = null
+  let reloadGeneration = null
+  let reloadDeadline = null
   for (;;) {
     if (!health) {
+      reloadGeneration = null
+      reloadDeadline = null
       healthUnavailableSince ??= now()
       // A live process is mid-restart and gets the restart window; a process
       // that is gone cannot recover, so that is reported within the notice.
@@ -2278,6 +2285,19 @@ async function ensureDaemonFresh({
     if (verdict.unknown) return verdict
     if (!verdict.stale) return { stale: false }
     if (verdict.generationMissing) return verdict
+    if (verdict.generationMismatch && !verdict.building) {
+      const generation = entries.find((entry) => entry.bundle === verdict.bundle)?.stamp.generation
+      if (generation !== reloadGeneration || reloadDeadline === null) {
+        reloadGeneration = generation
+        reloadDeadline = now() + reloadWaitMs
+      }
+      if (now() >= reloadDeadline) {
+        return { ...verdict, reloadTimedOut: true, reloadWaitMs }
+      }
+    } else {
+      reloadGeneration = null
+      reloadDeadline = null
+    }
     if (now() > (verdict.building || verdict.generationMismatch ? hardDeadline : noticeDeadline)) return verdict
     await wait()
     health = await getHealth()
@@ -2369,6 +2389,9 @@ function describeStaleness(freshness, pattern) {
   }
   if (freshness.generationMissing) {
     return `${freshness.bundle} or the running daemon has no build generation. Restart the daemon to load the current build.`
+  }
+  if (freshness.reloadTimedOut) {
+    return `Stuck reload: ${freshness.bundle} compiled, but the daemon still serves the old generation after ${Math.round(freshness.reloadWaitMs / 1000)}s. Check ./scripts/test-run daemon logs -t before restarting it.`
   }
   if (freshness.generationMismatch) {
     return `${freshness.bundle} compiled, but the daemon has not loaded that generation within ${Math.round(REBUILD_WAIT_MS / 1000)}s.`
