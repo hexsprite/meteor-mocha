@@ -27,6 +27,22 @@ const entries = [
   '124 /usr/bin/node /worktree/meteor/main.js --config \'{"MONGO_PASSWORD":"SYNTHETIC_PREFIX_KEY"}\'',
   '125 /usr/bin/node /worktree/meteor/main.js --config \'{"SecretAccessKey":"SYNTHETIC_SECRET_KEY"}\'',
 ];
+// A flattened snapshot can make part of a password look like a separate option.
+const mongoPasswords = [
+  ['127 /usr/bin/mongosh --host local.test -p SYNTHETIC_SHORT_PASSWORD',
+   '127 /usr/bin/mongosh --host local.test -p [redacted]'],
+  ['128 /usr/bin/mongo -p SYNTHETIC_LEGACY_PASSWORD',
+   '128 /usr/bin/mongo -p [redacted]'],
+  ['129 mongo -P SYNTHETIC_UPPER_PASSWORD --SYNTHETIC_OPTION_FRAGMENT --quiet',
+   '129 mongo -P [redacted]'],
+  ['130 /usr/bin/mongosh -P -SYNTHETIC_DASH_PREFIX --quiet',
+   '130 /usr/bin/mongosh -P [redacted]'],
+];
+const shortFlagControls = [
+  '55 /usr/bin/node -p 8080',
+  '56 /usr/bin/bash -p',
+  '57 /usr/bin/mongosh --host local.test -p',
+];
 const controls = [
   '116 /usr/bin/node /worktree/meteor/main.js --email operator@example.test --verbose',
   '117 /usr/bin/mongod --dbpath /worktree/.meteor/local/db',
@@ -44,16 +60,19 @@ for (const entry of entries) {
   });
 }
 
+test('redacts the ambiguous tail after short Mongo passwords and preserves preceding options', () => {
+  for (const [entry, expected] of mongoPasswords) assert.equal(redactProcessEntry(entry), expected);
+});
+
 test('preserves benign arguments, worktree identity and standalone emails', () => {
-  for (const entry of controls) assert.equal(redactProcessEntry(entry), entry);
+  for (const entry of [...controls, ...shortFlagControls]) assert.equal(redactProcessEntry(entry), entry);
   assert.ok(redactProcessEntry(entries[4]).includes('operator@example.test'));
   assert.ok(redactProcessEntry(entries[2]).includes('/worktree/meteor/main.js'));
 });
 
-test('snapshot logging redacts stubbed process arguments before writing diagnostics', () => {
+function assertSnapshotRedaction(fixtures, expected) {
   const directory = mkdtempSync(join(tmpdir(), 'snapshot-credentials-'));
   mkdirSync(join(directory, '.meteor/local'), { recursive: true });
-  const fixtures = [...entries, ...controls];
   const childProcess = {
     execSync: () => Buffer.from(''),
     execFileSync: (file, args) => {
@@ -78,8 +97,20 @@ test('snapshot logging redacts stubbed process arguments before writing diagnost
     const log = readFileSync(join(directory, '.meteor/local/test-daemon.log'), 'utf8');
     assert.ok(!log.includes('SYNTHETIC_'), 'snapshot must contain no synthetic credential');
     const snapshot = JSON.parse(log.replace('[daemon-event] ', '')).snapshot;
-    assert.deepEqual(snapshot.meteor_procs, fixtures.map(redactProcessEntry));
+    assert.deepEqual(snapshot.meteor_procs, expected);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+}
+
+test('snapshot logging redacts stubbed process arguments before writing diagnostics', () => {
+  const fixtures = [...entries, ...controls];
+  assertSnapshotRedaction(fixtures, fixtures.map(redactProcessEntry));
+});
+
+test('snapshot logging redacts short Mongo passwords and keeps benign short flags', () => {
+  assertSnapshotRedaction(
+    [...mongoPasswords.map(([entry]) => entry), ...shortFlagControls],
+    [...mongoPasswords.map(([, expected]) => expected), ...shortFlagControls],
+  );
 });

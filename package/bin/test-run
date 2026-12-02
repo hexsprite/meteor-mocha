@@ -1014,6 +1014,10 @@ function logDaemonEvent(event, data = {}, { quiet = false } = {}) {
 function redactProcessEntry(entry) {
   const credentialName = /(?:token|pass(?:word|wd|phrase)|secret|credentials?|authorization|api[_-]?key|private[_-]?key|secret[_-]?(?:access[_-]?)?key)$/i
   let redacted = entry.replace(/(mongodb(?:\+srv)?:\\*\/\\*\/[^\s/:@]+:)[^@]*@/gi, '$1[redacted]@')
+  const mongoShell = /^\s*\d+\s+(?:\S*\/)?(?:mongosh|mongo)(?=\s|$)/
+  if (mongoShell.test(redacted)) {
+    redacted = redacted.replace(/(\s-[pP])\s+\S[\s\S]*/, '$1 [redacted]')
+  }
   for (const match of redacted.matchAll(/--([\w"'\\-]+)\s+/g)) {
     const name = match[1].replace(/["'\\]/g, '')
     if (credentialName.test(name)) {
