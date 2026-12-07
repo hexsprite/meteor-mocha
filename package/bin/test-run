@@ -120,12 +120,14 @@ const mongoTimeoutSnippets = [
   'PoolClearedOnNetworkError',
   'MongoServerSelectionError',
   'MongoNetworkError',
+  'MongoNetworkTimeoutError',
   'Connection to 127.0.0.1:9101',
 ]
 
 function isMongoTimeoutMessage(message) {
   if (!message) return false
-  return mongoTimeoutSnippets.some(snippet => message.includes(snippet))
+  return mongoTimeoutSnippets.some(snippet => message.includes(snippet)) ||
+    /Socket connect timed out after \d+ms \(connectTimeoutMS: \d+\)/.test(message)
 }
 
 function getHotReloadFilePath() {
@@ -3182,6 +3184,7 @@ module.exports = {
   isActivityEvent,
   parseDaemonHealthResponse,
   isMongoTimeoutMessage,
+  hasMongoTimeoutEvidence,
   isDaemonErrorLine,
   detectWatcherStartFailure,
   startupPollResult,
